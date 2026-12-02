@@ -1,97 +1,78 @@
-// Crystal Slide Glacier — make.fun entry program (Node 22, standard library only).
+// main.ts — Crystal Slide Glacier (make.fun program entry, Node 22, stdlib only).
 //
-// The entry itself is the X post: an AI agent builds a tiny browser ice-sliding
-// puzzle game from one prompt while you watch, and the video of it is posted on X.
-// This program has exactly one job: hand POST.json — the post's address — to
-// the grader. It copies POST.json from the repository root to
-// /output/POST.json, after checking it names a real X post. Nothing this
-// program writes about the post is scored: the house reads the post itself
-// from X.
+// Reads POST.json (the X post carrying the entry video), validates it, and
+// copies it byte-for-byte to the output directory for the grader.
 //
-// The POST.json this entry ships holds a placeholder address, so this program
-// refuses it (exit 1): replace the placeholder with your post's address
-// before you submit.
+//   MAKEFUN_BOT_DIR=. MAKEFUN_OUTPUT_DIR=out node main.ts
 //
-// The one prompt that built the game (see index.html):
-//   "Build a tiny browser ice-sliding puzzle game: a penguin slides across a
-//   glacier, collecting all 6 crystals and reaching the igloo before the
-//   75-second cold timer runs out. Sliding moves until hitting a wall or rock,
-//   cracks cost a heart, 3 hearts. Score, snow particles, win/lose screens,
-//   WebAudio bleeps."
-//
-// Outside the grader's container, MAKEFUN_BOT_DIR and MAKEFUN_OUTPUT_DIR
-// stand in for /bot and /output:
-//   mkdir -p out && MAKEFUN_BOT_DIR=. MAKEFUN_OUTPUT_DIR=out node main.ts
+// POST.json must hold the real post URL, e.g.
+//   {"url": "https://x.com/icecy7332/status/2128036868755460198"}
+// A placeholder URL (containing REPLACE_AFTER_POSTING) is refused with
+// exit 1: the entry is only submittable once vu has posted the video.
+import { readFileSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-import { copyFileSync, mkdirSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+const BANNER = 'crystal-slide-glacier — one prompt, one glacier';
+const PROMPT =
+  'Build a tiny browser ice-sliding puzzle game: a penguin slides across a glacier, ' +
+  'collecting all 6 crystals and reaching the igloo before the 75-second cold timer runs out. ' +
+  'Sliding moves until hitting a wall or rock, cracks cost a heart, 3 hearts. ' +
+  'Score, snow particles, win/lose screens, WebAudio bleeps.';
 
-const BOT_DIR = process.env.MAKEFUN_BOT_DIR ?? '/bot';
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+console.log(BANNER);
+console.log(`prompt: "${PROMPT}"`);
 
-const ONE_PROMPT =
-  'Build a tiny browser ice-sliding puzzle game: a penguin slides across a ' +
-  'glacier, collecting all 6 crystals and reaching the igloo before the ' +
-  '75-second cold timer runs out. Sliding moves until hitting a wall or rock, ' +
-  'cracks cost a heart, 3 hearts. Score, snow particles, win/lose screens, ' +
-  'WebAudio bleeps.';
+const scriptDir: string = dirname(fileURLToPath(import.meta.url));
+const botDir: string = process.env.MAKEFUN_BOT_DIR || scriptDir;
+const outDir: string = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+const postPath: string = join(botDir, 'POST.json');
 
-const POST_URL =
-  /^https:\/\/(www\.|mobile\.)?(x\.com|twitter\.com)\/[^/]+\/status\/\d+([/?#].*)?$/;
-const PLACEHOLDER = 'REPLACE_AFTER_POSTING';
-const MAX_POST_BYTES = 16384;
-
-function fail(message: string): never {
-  console.error(`crystal-slide-glacier: ${message}`);
+let raw: Buffer;
+try {
+  raw = readFileSync(postPath);
+} catch {
+  console.error(
+    `crystal-slide-glacier: cannot read ${postPath} — run from the repo root ` +
+      `or set MAKEFUN_BOT_DIR`,
+  );
   process.exit(1);
 }
 
-console.log('crystal-slide-glacier — one prompt, one glacier');
-console.log(`prompt: "${ONE_PROMPT}"`);
-
-const postPath = join(BOT_DIR, 'POST.json');
-let size: number;
+let post: { url?: unknown };
 try {
-  size = statSync(postPath).size;
+  post = JSON.parse(raw.toString('utf8'));
 } catch {
-  fail(`POST.json not found in ${BOT_DIR}`);
-}
-if (size > MAX_POST_BYTES) {
-  fail(`POST.json is ${size} bytes, over the ${MAX_POST_BYTES}-byte limit`);
+  console.error('crystal-slide-glacier: POST.json is not valid JSON');
+  process.exit(1);
 }
 
-let post: unknown;
-try {
-  post = JSON.parse(readFileSync(postPath, 'utf8'));
-} catch (err) {
-  fail(`POST.json does not parse: ${(err as Error).message}`);
+const url: unknown = post.url;
+if (typeof url !== 'string' || url.length === 0) {
+  console.error('crystal-slide-glacier: POST.json holds no post URL');
+  process.exit(1);
 }
-if (typeof post !== 'object' || post === null || Array.isArray(post)) {
-  fail('POST.json must be a JSON object');
+if (url.includes('REPLACE_AFTER_POSTING')) {
+  console.error(
+    'crystal-slide-glacier: POST.json still holds the placeholder — replace it with the real post URL first',
+  );
+  process.exit(1);
 }
-const url = (post as { url?: unknown }).url;
-if (typeof url !== 'string') {
-  fail('POST.json must name an X post: https://x.com/<handle>/status/<id>');
-}
-if (url.includes(PLACEHOLDER)) {
-  fail('POST.json still holds the placeholder — replace it with the real post URL first');
-}
-if (!POST_URL.test(url)) {
-  fail('POST.json must name an X post: https://x.com/<handle>/status/<id>');
-}
-
-mkdirSync(OUTPUT_DIR, { recursive: true });
-const outPath = join(OUTPUT_DIR, 'POST.json');
-try {
-  copyFileSync(postPath, outPath);
-} catch (err) {
-  fail(`POST.json could not be copied to ${OUTPUT_DIR}: ${(err as Error).message}`);
-}
-// Read the copy back and check it round-trips byte-for-byte.
-const copied = readFileSync(outPath, 'utf8');
-if (copied !== readFileSync(postPath, 'utf8')) {
-  fail('POST.json copy does not match the original');
+if (!/^https:\/\/(x\.com|twitter\.com)\/\w+\/status\/\d+$/.test(url)) {
+  console.error(`crystal-slide-glacier: not an X post URL: ${url}`);
+  process.exit(1);
 }
 
 console.log(`post: ${url}`);
-console.log(`POST.json copied to ${outPath} (${size} bytes)`);
+mkdirSync(outDir, { recursive: true });
+const outPath: string = join(outDir, 'POST.json');
+writeFileSync(outPath, raw);
+chmodSync(outPath, 0o644);
+// Verify the copy is byte-for-byte: a truncated or altered copy would
+// send the grader a different post URL than the one validated above.
+const copied: Buffer = readFileSync(outPath);
+if (!copied.equals(raw)) {
+  console.error(`crystal-slide-glacier: copy mismatch at ${outPath}`);
+  process.exit(1);
+}
+console.log(`POST.json copied to ${outPath} (${raw.length} bytes)`);
