@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Crystal Slide Glacier — one prompt, one game</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; padding: 0; background: #0b1e33; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: flex-start; justify-content: center; font-family: system-ui, sans-serif; }
+  canvas { display: block; background: #123a5c; box-shadow: 0 0 60px rgba(0,0,0,.5); }
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="720"></canvas>
+<script>
+'use strict';
+// Crystal Slide Glacier — built from ONE prompt:
+// "Build a tiny browser ice-sliding puzzle game: a penguin slides across a
+// glacier, collecting all 6 crystals and reaching the igloo before the
+// 75-second cold timer runs out. Sliding moves until hitting a wall or rock,
+// cracks cost a heart, 3 hearts. Score, snow particles, win/lose screens,
+// WebAudio bleeps."
+//
+// Rules: WASD / arrow keys slide the penguin. Once sliding, it only stops at
+// a wall or a rock. Slide over all 6 crystals, then slide through the igloo
+// door to win. Sliding into a crack costs 1 heart (3 hearts). The cold timer
+// runs out at 0. R restarts. Click or any key starts. ?demo=1 runs an
+// autopilot; ?time=N overrides the timer (seconds).
+
+// ---- level: '#' wall, 'R' rock, 'X' crack, 'C' crystal, 'S' start, 'E' igloo ----
+const LEVEL = [
+  '############',
+  '#S.C.C..R.X#',
+  '#.C.R.E....#',
+  '#R..R.RC...#',
+  '#R...R...R.#',
+  '#X...R......#',
+  '#.R...RR..R#',
+  '#.R..C...C.#',
+  '############',
+];
+const TILE = 64, COLS = 12, ROWS = 9;
+const BOARD_W = COLS * TILE, BOARD_H = ROWS * TILE;
+const OX = (1280 - BOARD_W) / 2, OY = 96;
+const TIME_LIMIT = 75, TOTAL_CRYSTALS = 6;
+
+const params = new URLSearchParams(location.search);
+const DEMO = params.get('demo') === '1';
+const SEED = parseInt(params.get('seed') || '7', 10);
+const TIME_OVERRIDE = params.has('time') ? parseFloat(params.get('time')) : null;
+
+// Seeded PRNG (visual snow + particles only — gameplay is deterministic).
+let rngState = (SEED * 2654435761) >>> 0;
+function rnd() {
+  rngState = (rngState * 1664525 + 1013904223) >>> 0;
+  return rngState / 4294967296;
+}
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+const cellAt = (x, y) => LEVEL[y][x];
+const crystals = [];
+let startCell = null, exitCell = null;
+for (let y = 0; y < ROWS; y++) {
+  for (let x = 0; x < COLS; x++) {
+    const c = cellAt(x, y);
+    if (c === 'C') crystals.push({ x, y, taken: false });
+    else if (c === 'S') startCell = { x, y };
+    else if (c === 'E') exitCell = { x, y };
+  }
+}
+const crystalAt = new Map(crystals.map((c, i) => [`${c.x},${c.y}`, i]));
+const DIRS = { R: [1, 0], L: [-1, 0], D: [0, 1], U: [0, -1] };
+const DIR_ORDER = ['R', 'L', 'D', 'U'];
+const ALL_CRYSTALS_MASK = (1 << TOTAL_CRYSTALS) - 1;
+
+// Slide the penguin from (x, y) in `dir` until a wall/rock stops it.
+// Returns { fellAt } if the slide crosses a crack, else the stopping tile,
+// the crystal mask after the slide, and whether the igloo was reached
+// with every crystal collected.
+function slide(x, y, mask, dir) {
+  const [dx, dy] = DIRS[dir];
+  let cx = x, cy = y, m = mask, won = false;
+  for (;;) {
+    const nx = cx + dx, ny = cy + dy;
+    const c = cellAt(nx, ny);
+    if (c === '#' || c === 'R') break;
+    if (c === 'X') return { fellAt: { x: nx, y: ny }, mask: m };
+    cx = nx; cy = ny;
+    const ci = crystalAt.get(`${cx},${cy}`);
+    if (ci !== undefined) m |= (1 << ci);
+    if (cx === exitCell.x && cy === exitCell.y && m === ALL_CRYSTALS_MASK) won = true;
+  }
+  return { x: cx, y: cy, mask: m, won };
+}
+
+// BFS over (x, y, collected-mask): shortest slide sequence to the igloo
+// with all crystals. Used by the demo autopilot (and only by it).
+function planPath(x, y, mask) {
+  const key = (a, b, m) => `${a},${b},${m}`;
+  const prev = new Map([[key(x, y, mask), null]]);
+  const queue = [[x, y, mask]];
+  let winKey = null;
+  while (queue.length) {
+    const [cx, cy, cm] = queue.shift();
+    for (const d of DIR_ORDER) {
+      const r = slide(cx, cy, cm, d);
+      if (!r || r.fellAt) continue;
+      if (r.x === cx && r.y === cy && r.mask === cm) continue; // no-move slide
+      const k = key(r.x, r.y, r.mask);
+      if (prev.has(k)) continue;
+      prev.set(k, { from: key(cx, cy, cm), dir: d });
+      if (r.won) { winKey = k; queue.length = 0; break; }
+      queue.push([r.x, r.y, r.mask]);
+    }
+  }
+  if (!winKey) return null;
+  const path = [];
+  let k = winKey;
+  while (prev.get(k)) { const p = prev.get(k); path.unshift(p.dir); k = p.from; }
+  return path;
+}
+
+// ---- audio: tiny WebAudio bleeps, created lazily on first interaction ----
+let audioCtx = null;
+function beep(freq, dur, type, vol) {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = type || 'sine'; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol || 0.08, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + dur);
+  } catch (e) { /* audio is decoration; never break the game */ }
+}
+const sfxSlide = () => beep(220, 0.12, 'triangle', 0.05);
+const sfxCrystal = () => { beep(880, 0.12, 'sine', 0.09); setTimeout(() => beep(1320, 0.18, 'sine', 0.09), 70); };
+const sfxCrack = () => beep(110, 0.3, 'sawtooth', 0.08);
+const sfxWin = () => [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => beep(f, 0.25, 'sine', 0.1), i * 120));
+const sfxLose = () => [392, 330, 262].forEach((f, i) => setTimeout(() => beep(f, 0.3, 'triangle', 0.08), i * 160));
+
+// ---- game state ----
+const game = {
+  state: 'start', // start | playing | won | lost
+  hero: { x: startCell.x, y: startCell.y },
+  px: { x: 0, y: 0 }, // pixel coords (animated)
+  facing: 'R',
+  crystals: 0,
+  score: 0,
+  hearts: 3,
+  timeLeft: TIME_OVERRIDE !== null ? TIME_OVERRIDE : TIME_LIMIT,
+  sliding: null, // {path, i, fellAt, maskAfter, won}
+  frozenUntil: 0,
+  message: '',
+};
+window.__game = game;
+
+function maskOf() {
+  let m = 0;
+  crystals.forEach((c, i) => { if (c.taken) m |= (1 << i); });
+  return m;
+}
+function heroPx() {
+  return { x: OX + game.hero.x * TILE + TILE / 2, y: OY + game.hero.y * TILE + TILE / 2 };
+}
+game.px = heroPx();
+
+function reset() {
+  crystals.forEach(c => { c.taken = false; });
+  game.hero = { x: startCell.x, y: startCell.y };
+  game.px = heroPx();
+  game.crystals = 0; game.score = 0; game.hearts = 3;
+  game.timeLeft = TIME_OVERRIDE !== null ? TIME_OVERRIDE : TIME_LIMIT;
+  game.sliding = null; game.frozenUntil = 0; game.message = '';
+  game.state = 'playing';
+}
+function startGame() {
+  if (game.state !== 'playing') reset();
+}
+function lose(reason) {
+  if (game.state !== 'playing') return;
+  game.state = 'lost';
+  game.message = reason;
+  sfxLose();
+}
+function win() {
+  if (game.state !== 'playing') return;
+  game.state = 'won';
+  game.score += 500 + Math.round(game.timeLeft) * 10;
+  sfxWin();
+}
+
+function startSlide(dir) {
+  if (game.state !== 'playing' || game.sliding) return;
+  if (performance.now() < game.frozenUntil) return;
+  const r = slide(game.hero.x, game.hero.y, maskOf(), dir);
+  if (!r) return;
+  const [dx, dy] = DIRS[dir];
+  // Build the tile-by-tile animation path from the hero to the slide's end
+  // (or to the crack it falls into).
+  const end = r.fellAt || { x: r.x, y: r.y };
+  const steps = [];
+  let cx = game.hero.x, cy = game.hero.y;
+  while (!(cx === end.x && cy === end.y)) { cx += dx; cy += dy; steps.push({ x: cx, y: cy }); }
+  if (!steps.length) return; // bumping straight into a wall/rock
+  game.sliding = { path: steps, i: 0, fellAt: r.fellAt || null, maskAfter: r.mask, won: !!r.won };
+  game.facing = dir;
+  sfxSlide();
+}
+
+function finishSlide() {
+  const s = game.sliding;
+  game.sliding = null;
+  if (s.fellAt) {
+    game.hearts -= 1;
+    sfxCrack();
+    if (game.hearts <= 0) { lose('The penguin fell through the ice!'); return; }
+    game.hero = { x: startCell.x, y: startCell.y };
+    game.px = heroPx();
+    game.frozenUntil = performance.now() + 800;
+    return;
+  }
+  game.hero = { x: s.path[s.path.length - 1].x, y: s.path[s.path.length - 1].y };
+  let got = 0;
+  crystals.forEach((c, i) => {
+    if (!c.taken && (s.maskAfter & (1 << i))) { c.taken = true; got++; }
+  });
+  if (got) {
+    game.crystals += got;
+    game.score += got * 100;
+    sfxCrystal();
+    spawnBurst(game.px.x, game.px.y);
+  }
+  if (s.won) win();
+}
+
+// ---- particles ----
+const snow = [];
+for (let i = 0; i < 90; i++) {
+  snow.push({ x: rnd() * 1280, y: rnd() * 720, r: 1 + rnd() * 2.5, v: 12 + rnd() * 28, sway: rnd() * 6.28 });
+}
+const bursts = [];
+function spawnBurst(x, y) {
+  for (let i = 0; i < 26; i++) {
+    const a = rnd() * 6.283, sp = 60 + rnd() * 160;
+    bursts.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 0.7, max: 0.7 });
+  }
+}
+
+// ---- input ----
+const KEYMAP = { ArrowUp: 'U', KeyW: 'U', ArrowDown: 'D', KeyS: 'D', ArrowLeft: 'L', KeyA: 'L', ArrowRight: 'R', KeyD: 'R' };
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'KeyR') { reset(); return; }
+  const dir = KEYMAP[e.code];
+  if (!dir) return;
+  e.preventDefault();
+  if (game.state !== 'playing') { startGame(); return; }
+  startSlide(dir);
+});
+canvas.addEventListener('click', () => { if (game.state !== 'playing') startGame(); });
+
+// ---- demo autopilot: BFS plan, re-planned while idle every 0.25s ----
+let lastPlanAt = 0, demoPlan = null;
+function demoTick(now) {
+  if (game.state !== 'playing' || game.sliding) return;
+  if (now - lastPlanAt < 250) return;
+  lastPlanAt = now;
+  demoPlan = planPath(game.hero.x, game.hero.y, maskOf());
+  if (demoPlan && demoPlan.length) startSlide(demoPlan[0]);
+}
+
+// ---- rendering ----
+function drawTile(x, y) {
+  const px = OX + x * TILE, py = OY + y * TILE;
+  const c = cellAt(x, y);
+  ctx.fillStyle = (x + y) % 2 ? '#a8d8f0' : '#9ed2ee';
+  ctx.fillRect(px, py, TILE, TILE);
+  ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+  ctx.strokeRect(px + 0.5, py + 0.5, TILE - 1, TILE - 1);
+  if (c === '#') {
+    ctx.fillStyle = '#2c4a6b';
+    ctx.fillRect(px, py, TILE, TILE);
+    ctx.fillStyle = '#e8f4fb';
+    ctx.fillRect(px, py, TILE, 10);
+    ctx.fillStyle = '#3d6288';
+    ctx.fillRect(px, py + TILE - 8, TILE, 8);
+  } else if (c === 'R') {
+    ctx.fillStyle = '#7d8ea3';
+    ctx.beginPath();
+    ctx.roundRect(px + 8, py + 14, TILE - 16, TILE - 20, 12);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.ellipse(px + TILE / 2, py + 20, 18, 8, 0, 0, 6.283);
+    ctx.fill();
+  } else if (c === 'X') {
+    ctx.fillStyle = '#0e2a44';
+    ctx.beginPath();
+    ctx.moveTo(px + 8, py + 18);
+    ctx.lineTo(px + 26, py + 30); ctx.lineTo(px + 18, py + 40);
+    ctx.lineTo(px + 40, py + 48); ctx.lineTo(px + 56, py + 34);
+    ctx.lineTo(px + 48, py + 22); ctx.lineTo(px + 58, py + 12);
+    ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = '#061826'; ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(px + 10, py + 50); ctx.lineTo(px + 30, py + 44); ctx.lineTo(px + 52, py + 56);
+    ctx.stroke();
+  }
+}
+function drawCrystal(c, t) {
+  const px = OX + c.x * TILE + TILE / 2, py = OY + c.y * TILE + TILE / 2;
+  const bob = Math.sin(t / 300 + c.x) * 3;
+  const s = 16 + Math.sin(t / 200 + c.y) * 2;
+  ctx.save();
+  ctx.translate(px, py + bob);
+  ctx.rotate(Math.PI / 4);
+  const g = ctx.createLinearGradient(-s, -s, s, s);
+  g.addColorStop(0, '#bff6ff'); g.addColorStop(0.5, '#37c8f5'); g.addColorStop(1, '#0e7fc4');
+  ctx.fillStyle = g;
+  ctx.fillRect(-s / 1.4, -s / 1.4, s * 1.4, s * 1.4);
+  ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.lineWidth = 2;
+  ctx.strokeRect(-s / 1.4, -s / 1.4, s * 1.4, s * 1.4);
+  ctx.restore();
+}
+function drawIgloo() {
+  const px = OX + exitCell.x * TILE + TILE / 2, py = OY + exitCell.y * TILE + TILE / 2;
+  ctx.fillStyle = '#f4faff';
+  ctx.beginPath(); ctx.arc(px, py + 12, 26, Math.PI, 0); ctx.fill();
+  ctx.fillRect(px - 26, py + 12, 52, 10);
+  ctx.strokeStyle = '#b9d6e8'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(px, py + 12, 26, Math.PI, 0); ctx.stroke();
+  ctx.fillStyle = '#123a5c';
+  ctx.beginPath(); ctx.arc(px, py + 14, 9, Math.PI, 0); ctx.fill();
+  ctx.fillRect(px - 9, py + 14, 18, 8);
+  if (game.crystals === TOTAL_CRYSTALS) {
+    ctx.fillStyle = '#ffd94d';
+    ctx.font = 'bold 13px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('OPEN!', px, py - 30);
+  }
+}
+function drawPenguin(x, y, facing) {
+  ctx.save();
+  ctx.translate(x, y);
+  if (facing === 'L') ctx.scale(-1, 1);
+  ctx.fillStyle = '#ff9f1c';
+  ctx.beginPath(); ctx.ellipse(-8, 20, 7, 4, 0, 0, 6.283); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(8, 20, 7, 4, 0, 0, 6.283); ctx.fill();
+  ctx.fillStyle = '#1d2f45';
+  ctx.beginPath(); ctx.ellipse(0, 0, 17, 22, 0, 0, 6.283); ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath(); ctx.ellipse(2, 4, 11, 15, 0, 0, 6.283); ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath(); ctx.arc(6, -8, 5, 0, 6.283); ctx.fill();
+  ctx.fillStyle = '#111111';
+  ctx.beginPath(); ctx.arc(7, -8, 2.5, 0, 6.283); ctx.fill();
+  ctx.fillStyle = '#ff9f1c';
+  ctx.beginPath(); ctx.moveTo(12, -4); ctx.lineTo(22, -1); ctx.lineTo(12, 2); ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+function drawHearts() {
+  for (let i = 0; i < 3; i++) {
+    const x = 1160 + i * 34, y = 34;
+    ctx.fillStyle = i < game.hearts ? '#ff5b7f' : 'rgba(255,255,255,0.25)';
+    ctx.beginPath();
+    ctx.moveTo(x, y + 8);
+    ctx.bezierCurveTo(x - 11, y - 2, x - 6, y - 12, x, y - 5);
+    ctx.bezierCurveTo(x + 6, y - 12, x + 11, y - 2, x, y + 8);
+    ctx.fill();
+  }
+}
+function drawOverlay(title, titleColor, lines) {
+  ctx.fillStyle = 'rgba(6,20,36,0.7)';
+  ctx.fillRect(0, 0, 1280, 720);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = titleColor;
+  ctx.font = 'bold 52px system-ui, sans-serif';
+  ctx.fillText(title, 640, 250);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '24px system-ui, sans-serif';
+  lines.forEach((line, i) => ctx.fillText(line, 640, 310 + i * 36));
+}
+function draw() {
+  const now = performance.now();
+  ctx.clearRect(0, 0, 1280, 720);
+  const sky = ctx.createLinearGradient(0, 0, 0, 720);
+  sky.addColorStop(0, '#0b1e33'); sky.addColorStop(0.55, '#123a5c'); sky.addColorStop(1, '#0b1e33');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, 1280, 720);
+  // HUD: title top-left, crystal/score counter top-RIGHT (the make.fun badge
+  // covers the top-left in the video), hearts top-right, timer centred.
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 30px system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('❄ Crystal Slide Glacier', 32, 46);
+  ctx.font = '20px system-ui, sans-serif';
+  ctx.fillStyle = '#bfe6f7';
+  ctx.textAlign = 'right';
+  ctx.fillText(`Crystals  ◆ ${game.crystals}/${TOTAL_CRYSTALS}    Score ${game.score}`, 1248, 78);
+  ctx.textAlign = 'left';
+  const tw = 420, tx = 640 - tw / 2;
+  ctx.fillStyle = 'rgba(255,255,255,0.2)';
+  ctx.fillRect(tx, 26, tw, 16);
+  const frac = Math.max(0, game.timeLeft / TIME_LIMIT);
+  ctx.fillStyle = frac > 0.33 ? '#37c8f5' : '#ff5b7f';
+  ctx.fillRect(tx, 26, tw * frac, 16);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 18px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(`Cold timer  ${Math.ceil(Math.max(0, game.timeLeft))}s`, 640, 58);
+  drawHearts();
+  // In demo mode, say so on screen — the recorded gameplay segment shows it.
+  if (DEMO) {
+    ctx.fillStyle = 'rgba(191,230,247,0.9)';
+    ctx.font = 'bold 15px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('DEMO AUTOPILOT — BFS pathfinding', 32, 700);
+  }
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) drawTile(x, y);
+  drawIgloo();
+  crystals.forEach(c => { if (!c.taken) drawCrystal(c, now); });
+  if (game.state === 'start') {
+    ctx.fillStyle = 'rgba(255,217,77,0.9)';
+    ctx.font = 'bold 15px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('START', OX + startCell.x * TILE + TILE / 2, OY + startCell.y * TILE - 8);
+  }
+  drawPenguin(game.px.x, game.px.y, game.facing);
+  for (let i = bursts.length - 1; i >= 0; i--) {
+    const b = bursts[i];
+    ctx.fillStyle = `rgba(120,220,255,${b.life / b.max})`;
+    ctx.beginPath(); ctx.arc(b.x, b.y, 4, 0, 6.283); ctx.fill();
+  }
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  snow.forEach(f => {
+    ctx.beginPath(); ctx.arc(f.x, f.y, f.r, 0, 6.283); ctx.fill();
+  });
+  if (game.state === 'start') {
+    drawOverlay('Crystal Slide Glacier', '#ffffff', [
+      'A penguin slides across the ice — it only stops at walls and rocks.',
+      'Collect all 6 crystals, then slide through the igloo before the cold timer ends.',
+      'Cracks cost a heart. You have 3.',
+    ]);
+    ctx.fillStyle = '#ffd94d';
+    ctx.font = 'bold 26px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('WASD / Arrow keys to slide  •  R to restart  •  Click to play', 640, 440);
+  } else if (game.state === 'won') {
+    drawOverlay('You reached the igloo!', '#ffd94d', [
+      `All 6 crystals • Score ${game.score} • ${Math.ceil(game.timeLeft)}s of warmth left`,
+      'Press R to slide again',
+    ]);
+  } else if (game.state === 'lost') {
+    drawOverlay('The cold won this time', '#ff5b7f', [
+      `${game.message}  •  Score ${game.score}`,
+      'Press R to try again',
+    ]);
+  }
+}
+
+// ---- main loop ----
+let lastT = performance.now();
+function frame(now) {
+  const dt = Math.min(0.1, (now - lastT) / 1000);
+  lastT = now;
+  if (game.state === 'playing') {
+    game.timeLeft -= dt;
+    if (game.timeLeft <= 0) { game.timeLeft = 0; lose('The 75-second cold timer ran out!'); }
+  }
+  // Slide animation: 16 tiles/sec.
+  if (game.sliding) {
+    const s = game.sliding;
+    const target = s.path[s.i];
+    const tx = OX + target.x * TILE + TILE / 2, ty = OY + target.y * TILE + TILE / 2;
+    const dx = tx - game.px.x, dy = ty - game.px.y;
+    const dist = Math.hypot(dx, dy);
+    const step = 16 * TILE * dt;
+    if (dist <= step) {
+      game.px.x = tx; game.px.y = ty;
+      s.i++;
+      if (s.i >= s.path.length) finishSlide();
+    } else {
+      game.px.x += dx / dist * step;
+      game.px.y += dy / dist * step;
+    }
+  }
+  snow.forEach(f => {
+    f.y += f.v * dt;
+    f.x += Math.sin(now / 900 + f.sway) * 12 * dt;
+    if (f.y > 720) { f.y = -4; f.x = rnd() * 1280; }
+  });
+  for (let i = bursts.length - 1; i >= 0; i--) {
+    const b = bursts[i];
+    b.x += b.vx * dt; b.y += b.vy * dt; b.life -= dt;
+    if (b.life <= 0) bursts.splice(i, 1);
+  }
+  if (DEMO) demoTick(now);
+  draw();
+  requestAnimationFrame(frame);
+}
+
+draw();
+requestAnimationFrame(frame);
+window.__gameReady = true;
+if (DEMO) startGame();
+</script>
+</body>
+</html>
